@@ -10,7 +10,7 @@ Easy Git takes inspiration from GitKraken's three-panel interface. It is an inde
 
 ## Features
 
-- **Multiple repositories:** browse folders, open and reorder repository tabs, and restore open repositories on startup. Each tab keeps its own draft, selection, and view state during the session.
+- **Multiple repositories:** browse folders, open and reorder repository tabs, and restore open repositories in the saved tab order on startup. Tab changes are saved locally. Each tab keeps its own draft, selection, and view state during the session.
 - **Commit graph:** inspect branches, merges, commit details, and changed files. Commit and stash times use the computer’s local timezone (including daylight saving); graph rows show date and time, with seconds and timezone in details/tooltips. Clicking a local or remote branch scrolls to its tip, loading additional history when necessary.
 - **File workflow:** separate Unstaged and Staged panels, Path and Tree views, filtering, inline diffs with line numbers, Ctrl/Shift selection, file/line/hunk staging, unstaging, and confirmed discard.
 - **Git operations:** commit, create and switch branches, create tags, manual fetch from the toolbar, fast-forward-only pull, push (first push of a branch without an upstream publishes it to `origin` and sets tracking), cherry-pick, merge, revert, soft/mixed/hard reset, clone, initialization, branch deletion, and force push with an explicit lease. Pull preserves compatible local changes, including staged changes. If restoring a temporary backup fails, it remains in the stash for recovery and the error is shown.

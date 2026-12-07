@@ -99,6 +99,36 @@ int main() {
         app.config_path = (base / ".easy_git").string();
         require(app.tabs.size() == 2,"Opening the second repository replaced the first");
         auto* a = app.tabs[0].get(); auto* b = app.tabs[1].get(); int a_id = a->id, b_id = b->id;
+        {
+            auto drag_first_tab_right = [&] {
+                ImGuiWindow* window = nullptr;
+                for (auto* candidate : GImGui->Windows)
+                    if (candidate->Active && std::string(candidate->Name).find("/repository_tabs_") != std::string::npos) window = candidate;
+                require(window != nullptr,"Repository tab bar missing");
+                auto* bar = GImGui->TabBars.GetByKey(window->GetID("repositories"));
+                require(bar && bar->Tabs.Size >= 2,"Repository tabs missing");
+                auto id = ImHashStr(("###repo_"+std::to_string(app.tabs[0]->id)).c_str(),0,bar->ID);
+                auto* item = ImGui::TabBarFindTabByID(bar,id);
+                require(item != nullptr,"First repository tab missing");
+                float width = item->Width;
+                float x = bar->BarRect.Min.x + item->Offset + width/2;
+                float y = bar->BarRect.Min.y + bar->BarRect.GetHeight()/2;
+                io.AddMousePosEvent(x,y); frame(app);
+                io.AddMouseButtonEvent(0,true); frame(app);
+                io.AddMousePosEvent(x+width+80,y); frame(app); frame(app);
+                io.AddMouseButtonEvent(0,false); frame(app); frame(app);
+            };
+            drag_first_tab_right();
+            require(app.tabs[0]->id == b_id && app.tabs[1]->id == a_id,"Dragging did not reorder repository tabs");
+            auto saved = eg::read_settings(app.config_path);
+            require(saved.repositories == std::vector<std::string>{b->repo.root,a->repo.root},"Reordered tabs were not saved immediately");
+            App restarted; restarted.initialize(app.config_path);
+            require(restarted.tabs.size() == 2 && restarted.tabs[0]->opened_path == b->repo.root &&
+                restarted.tabs[1]->opened_path == a->repo.root,"Restart did not restore repository tab order");
+            restarted.shutdown();
+            drag_first_tab_right();
+            require(app.tabs[0]->id == a_id && app.tabs[1]->id == b_id,"Reordering tabs back failed");
+        }
         eg::Git(root_a.string()).checked({"branch","external-refresh-test"});
         std::ofstream(root_a/"external-refresh.txt") << "external change\n";
         io.AddMousePosEvent(30,18); frame(app);

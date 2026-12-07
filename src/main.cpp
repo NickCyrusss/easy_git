@@ -1,6 +1,7 @@
 #include "git.h"
 #include "app_services.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
 #include <GLFW/glfw3.h>
@@ -2336,6 +2337,7 @@ struct App {
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{16,10});
         if (ImGui::BeginTabBar("repositories",ImGuiTabBarFlags_Reorderable | ImGuiTabBarFlags_FittingPolicyScroll |
             ImGuiTabBarFlags_AutoSelectNewTabs | ImGuiTabBarFlags_DrawSelectedOverline)) {
+            std::map<ImGuiID,int> tab_ids;
             for (const auto& tab : tabs) {
                 auto name = tab->repo.root.empty() ? "New repository" : fs::path(tab->repo.root).filename().string();
                 // Render user-controlled names separately from ImGui's ID suffix syntax.
@@ -2345,6 +2347,7 @@ struct App {
                 if (tab->message[0] || tab->description[0]) name += " *";
                 if (!tab->error.empty()) name += " !";
                 name += "###repo_" + std::to_string(tab->id);
+                tab_ids[ImGui::GetID(name.c_str())] = tab->id;
                 bool keep = true;
                 auto flags = tab->id == focus ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
                 if (ImGui::BeginTabItem(name.c_str(),&keep,flags)) {
@@ -2354,6 +2357,13 @@ struct App {
                 if (!keep) close = tab->id;
             }
             create = ImGui::TabItemButton("+",ImGuiTabItemFlags_Trailing);
+            size_t next = 0;
+            for (const auto& item : GImGui->CurrentTabBar->Tabs) {
+                auto id = tab_ids.find(item.ID);
+                if (id == tab_ids.end()) continue;
+                auto tab = std::find_if(tabs.begin()+next,tabs.end(),[&](const auto& t) { return t->id == id->second; });
+                if (tab != tabs.end()) { std::rotate(tabs.begin()+next,tab,tab+1); ++next; }
+            }
             ImGui::EndTabBar();
         }
         ImGui::PopStyleVar(); focus = 0;
