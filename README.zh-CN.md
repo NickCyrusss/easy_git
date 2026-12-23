@@ -4,7 +4,7 @@
 
 使用 **C++17 + Dear ImGui + GLFW + OpenGL** 实现的 **Linux 与 Windows** 桌面 Git 客户端。提供多仓库标签页、提交关系图、浅色/深色主题和可选的 AI 提交信息生成。界面参考 GitKraken；本项目独立开发，与 GitKraken 无隶属或合作关系。
 
-项目处于早期开发阶段，采用 [MIT 许可证](LICENSE)。
+项目处于早期开发阶段，采用 [MITNC-1.0 许可证](LICENSE)。
 
 ![实际运行截图：多仓库与文件面板](docs/multiple-repositories.png)
 
@@ -262,4 +262,4 @@ xvfb-run -a python3 tests/icon_smoke.py build/easy_git
 
 ## 许可证与致谢
 
-项目代码采用 [MIT 许可证](LICENSE)。感谢 [Dear ImGui](https://github.com/ocornut/imgui)、[GLFW](https://github.com/glfw/glfw)、[libcurl](https://curl.se/libcurl/)、[json-c](https://github.com/json-c/json-c) 和 [Git](https://git-scm.com/)。第三方项目遵循各自的许可证。
+项目代码采用 [MITNC-1.0 许可证](LICENSE)。感谢 [Dear ImGui](https://github.com/ocornut/imgui)、[GLFW](https://github.com/glfw/glfw)、[libcurl](https://curl.se/libcurl/)、[json-c](https://github.com/json-c/json-c) 和 [Git](https://git-scm.com/)。第三方项目遵循各自的许可证。
