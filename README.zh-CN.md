@@ -151,7 +151,7 @@ ImGui 固定为 `v1.92.5`，GLFW 固定为 `3.4`，首次配置时由 CMake 下�
 - 提交右键菜单或右侧 **Actions** 提供 **Cherry-pick、Merge、Revert、Reset**；分支右键也可合并到当前分支。对合并提交执行 Cherry-pick / Revert 时可选择主线父提交。
 - **Reset** 支持 Soft（保留暂存区与工作文件）、Mixed（重置暂存区，保留工作文件）、Hard（覆盖暂存区与工作文件）；执行前确认，Hard 还需勾选丢弃本地改动。Hard 也可能删除阻碍恢复路径的未跟踪文件。
 - **Terminal** 位于当前仓库工具栏的 **Refresh** 后，点击后在当前仓库目录打开终端。Linux 使用 `xdg-terminal-exec` 或系统配置的 `x-terminal-emulator`；Windows 打开系统命令解释器（`COMSPEC`）。
-- **Pull** 允许保留不冲突的本地修改和暂存状态；如果临时备份无法自动恢复，会显示错误并保留在 Stash 中供恢复。
+- **Pull** 保留不冲突的本地修改和暂存状态。如果远端改动与本地修改冲突，Pull 会报错并保留当前分支和本地内容。
 - 顶部 **Pull / Push** 后的 **Stash** 按钮一键保存当前仓库全部已暂存、未暂存和未跟踪改动（不包含被忽略文件），名称取自 **Commit summary**；摘要为空时使用 `Saved from easy git`。成功后清空 **Commit summary**，保留 Description；失败或操作期间输入了新摘要时保留摘要。没有改动、尚无首次提交或操作进行中时不可用。
 - Stash 名称不显示 `stash@{n}` 前缀，提交图中使用紫色 **STASH** 标签与分支标识区分，适配浅色和深色主题；**Commit graph** 中的 Stash 条目紧挨各自基准提交之前显示，并连到该提交；同一基准的多个 Stash 按新到旧排列。显示作者及日期，支持搜索、点击预览、右键 Apply／Delete。基准提交尚未加载时，Stash 仍可在左侧访问，加载到基准提交后再显示到图中。
 - **Stash changes** 保存已跟踪和未跟踪文件。**单击 Stash 仅预览，双击左侧 Stash 直接应用并保留原 Stash**（不恢复原暂存状态，需要时使用右键 Apply 勾选恢复）：右侧显示 Stash Files，点击文件在中央查看 Diff；**右键 Apply / Delete**，执行前确认。Apply 保留原 Stash，可勾选恢复暂存状态；列表已变化时，Delete 拒绝使用过期的位置删除。
@@ -180,7 +180,7 @@ ImGui 固定为 `v1.92.5`，GLFW 固定为 `3.4`，首次配置时由 CMake 下�
 
 - 工作区 Diff 点击增删行进行选择，支持 Ctrl 切换、Shift 范围选择；点击 **Stage lines** 或右键 **Stage selected lines** 暂存所选行，每个 `@@` 区块有 **Stage hunk**。从 **Staged Files** 打开已暂存 Diff，可点击 **Unstage lines** 或 **Unstage hunk** 按行／区块取消暂存。操作只修改暂存区，预览过期时拒绝执行。二进制、符号链接、子模块及重命名使用整文件操作。
 - 从 **Unstaged Files** 打开 Diff，选中增删行后点击 **Discard lines** 或右键 **Discard selected lines...**；也可点击 `@@` 旁的 **Discard hunk**。确认框列出将丢弃的行，仅撤销所选未暂存改动，保留暂存内容和其他改动；预览变化时拒绝执行。支持最大 1 MiB 的普通文本文件；丢弃未跟踪文件的所有行会删除该文件，丢弃后无法在应用中撤销。
-- 点击冲突文件打开 **Resolve conflict**：左右对照 **Current／ours** 与 **Incoming／theirs**，下方直接编辑 **Output**。通过 Previous／Next 或非文本输入状态下的上下方向键导航冲突；可勾选两侧的行后 **Apply selected lines**，也可 **Take block／Take both blocks**。**Incoming first** 决定两侧内容合并顺序，**Undo choice** 可撤销最近 16 次选择操作；手工编辑使用文本框自身的撤销功能。支持 **Use entire file**，某侧删除时可 **Accept deletion**；二进制仅支持完整版本选择。仍有冲突标记时禁止保存。**Save and mark resolved** 保存并暂存结果，不自动提交；文件或索引被外部修改时拒绝保存。上限 1 MiB。Rebase 时 Current 是变基后的基准，Incoming 是正在重放的提交。
+- 在 **Conflicted files** 中打开文件，左右对照 **Current／ours** 和 **Incoming／theirs**，下方预览 **Output**。勾选任意一行或选取整块后，输出立即更新。通过 **Previous／Next** 或方向键切换区块，返回时保留勾选。**Undo choice** 可撤销最近 16 次选择，也可用 **Edit output** 手工编写结果。右键 **Take Current...／Take Incoming...** 可预览整份版本，也支持二进制和删除。清除所有冲突标记后，**Save and mark resolved** 保存并暂存结果。若文件或索引被外部修改，保存会被拒绝。解决完全部文件后，可用 **Continue** 完成正在进行的 Git 操作。文件上限为 1 MiB。Rebase 时 Current 是变基后的基准，Incoming 是正在重放的提交。
 - 打开仓库窗口增加 **Open / Clone / Initialize**。Clone 目标必须是新目录或空目录；初始化可指定初始分支、保留已有文件且不自动提交。完成后自动打开仓库。
 - Local / Remote 分支右键增加 **Delete branch...**，删除本地未合并分支需明确勾选，Git 会保护正在工作树检出的分支。远端删除校验已知分支 tip，避免删除已变化的分支。
 - **Push** 或当前本地分支右键增加 **Force push with lease...**，确认源分支及远端目标后执行；需要已配置 upstream 并获取远端跟踪分支。使用明确的 `--force-with-lease` 预期提交，远端 tip 变化时拒绝覆盖。

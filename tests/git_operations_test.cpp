@@ -17,7 +17,7 @@ void write(const fs::path& path, const std::string& text) { std::ofstream(path, 
 std::string read(const fs::path& path) { std::ifstream in(path, std::ios::binary); return {std::istreambuf_iterator<char>(in),{}}; }
 
 int main() {
-    fs::path root = eg::make_test_directory("easy-git-operations-");
+    fs::path root = eg::make_scratch_directory("easy-git-operations-");
     try {
         eg::Git git(root.string());
         git.checked({"init","--initial-branch=main"});

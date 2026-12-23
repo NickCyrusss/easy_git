@@ -1,6 +1,5 @@
 #pragma once
-// Small portable helpers for the two places that need a temporary file: the
-// settings store (atomic replace) and the workflow layer (patch/editor content).
+// Portable helpers for scratch files, scratch directories and atomic replacement.
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -116,8 +115,8 @@ inline void remove_tree(const std::filesystem::path& path) {
     std::filesystem::remove_all(path, ec);
 }
 
-// Create a fresh directory for a test fixture; the portable stand-in for mkdtemp.
-inline std::filesystem::path make_test_directory(const std::string& prefix) {
+// Create a fresh scratch directory using the platform's writable location.
+inline std::filesystem::path make_scratch_directory(const std::string& prefix) {
     static std::atomic<unsigned long long> counter{0};
     auto base = scratch_directory();
     if (base.empty()) throw std::runtime_error("Cannot create a temporary directory: no writable location.");

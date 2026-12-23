@@ -74,7 +74,7 @@ struct Server {
 int main() {
 #ifdef _WIN32
     WSADATA winsock{}; if (WSAStartup(MAKEWORD(2,2),&winsock) != 0) return 1;
-    fs::path root = eg::make_test_directory("easy-git-services-"), config = root / ".easy_git";
+    fs::path root = eg::make_scratch_directory("easy-git-services-"), config = root / ".easy_git";
 #else
     char pattern[] = "/tmp/easy-git-services-XXXXXX"; char* temp = mkdtemp(pattern); if (!temp) return 1;
     fs::path root(temp), config = root / ".easy_git";

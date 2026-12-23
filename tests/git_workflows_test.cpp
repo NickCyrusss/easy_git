@@ -19,7 +19,7 @@ std::vector<int> changes(const std::string& patch,const std::string& match = {})
 }
 eg::File file(const eg::Git& git,const std::string& path) { for (auto f:git.load().files) if(f.path==path) return f; throw std::runtime_error("File missing from status: " + path); }
 int main() {
-    fs::path root = eg::make_test_directory("easy-git-workflows-"), repo=root/"repo";
+    fs::path root = eg::make_scratch_directory("easy-git-workflows-"), repo=root/"repo";
     try {
         eg::Git::initialize(repo.string(),"main"); eg::Git git(repo.string());
         git.checked({"config","user.name","Workflow Test"}); git.checked({"config","user.email","test@example.invalid"}); git.checked({"config","commit.gpgsign","false"});
@@ -144,6 +144,21 @@ int main() {
         for(auto r:git.load().refs) if(r.name=="unmerged") { rejects([&]{git.delete_branch(r);}); git.delete_branch(r,true); }
         fs::path remote=root/"remote.git"; eg::Git(root.string()).checked({"init","--bare","--initial-branch=main",remote.string()});
         git.checked({"remote","add","origin",remote.string()}); git.checked({"push","-u","origin","main"});
+        {
+            const std::string tag = "refs/tags/release/test";
+            git.checked({"-c","tag.gpgSign=false","tag","-a","-m","original","release/test"});
+            git.checked({"push","origin",tag});
+            const auto original = git.load().refs.back();
+            require(original.full == tag && original.object_id != original.id,"Annotated tag object was not captured");
+            git.checked({"-c","tag.gpgSign=false","tag","-fa","-m","replacement","release/test"});
+            rejects([&]{git.delete_tag(original);});
+            const auto replacement = git.load().refs.back();
+            require(replacement.full == tag && replacement.id == original.id && replacement.object_id != original.object_id,
+                    "Deleting a stale tag affected its replacement");
+            git.delete_tag(replacement);
+            require(git.run({"show-ref","--verify",tag}).code != 0 &&
+                    eg::Git(remote.string()).run({"show-ref","--verify",tag}).code == 0,"Tag deletion did not stay local");
+        }
         eg::Git::clone(remote.string(),(root/"cloned repo").string()); require(eg::Git((root/"cloned repo").string()).load().has_head,"Clone did not create a usable repository");
         rejects([&]{eg::Git::clone(remote.string(),repo.string());});
         auto target=git.push_target(); git.force_push(target);

@@ -1,4 +1,5 @@
 #include "git.h"
+#include "fs_helpers.h"
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
@@ -277,7 +278,9 @@ Snapshot Git::load(int limit) const {
     // All file paths and subsequent operations are rooted at the worktree, even when opening a subfolder.
     Git repo(s.root, cancel_);
     s.operation = repo.operation_in_progress();
-    s.has_head = repo.run({"rev-parse", "--verify", "HEAD"}).code == 0;
+    auto head = repo.run({"rev-parse", "--verify", "HEAD"});
+    s.has_head = head.code == 0;
+    if (s.has_head) s.head_id = trim_line(head.out);
     auto branch = repo.run({"symbolic-ref", "--quiet", "--short", "HEAD"});
     s.branch = branch.code ? "Detached at " + trim_line(repo.checked({"rev-parse", "--short", "HEAD"}))
                            : trim_line(branch.out);
@@ -288,7 +291,7 @@ Snapshot Git::load(int limit) const {
     for (std::string line; std::getline(lines, line);) {
         size_t pos = 0;
         Ref ref;
-        ref.full = field(line, pos); ref.name = field(line, pos); ref.id = field(line, pos);
+        ref.full = field(line, pos); ref.name = field(line, pos); ref.id = ref.object_id = field(line, pos);
         if (pos < line.size()) { auto peeled = field(line, pos); if (!peeled.empty()) ref.id = peeled; }
         s.refs.push_back(std::move(ref));
     }
@@ -413,18 +416,54 @@ void Git::pull() const {
     if (!first.code) return;
     if (first.error.find("Your local changes to the following files would be overwritten by merge") == std::string::npos)
         throw std::runtime_error(first.error.empty() ? first.out : first.error);
+
+    // The failed fast-forward already fetched its target. Test the restore on
+    // that exact commit without changing the current worktree or stash list.
+    auto target = trim_line(checked({"rev-parse","--verify","FETCH_HEAD^{commit}"}));
+    auto preview = trim_line(checked({"stash","create","Easy Git pull preview"}));
+    if (preview.empty()) throw std::runtime_error(first.error);
+    {
+        auto scratch = make_scratch_directory("easy-git-pull-");
+        auto path = (scratch / "worktree").u8string();
+        struct Cleanup {
+            const Git git;
+            const std::string& path;
+            const std::filesystem::path& scratch;
+            ~Cleanup() {
+                try { git.run({"worktree","remove","--force","--",path}); } catch (...) {}
+                std::error_code ignored;
+                std::filesystem::remove_all(scratch,ignored);
+            }
+        } cleanup{Git(root_),path,scratch};
+        checked({"-c","core.hooksPath="+(scratch/"no-hooks").u8string(),"worktree","add","--detach","--",path,target});
+        auto trial = Git(path,cancel_).run({"-c","rerere.enabled=false","stash","apply","--index",preview});
+        if (trial.code || trial.truncated)
+            throw std::runtime_error("Pull stopped: cannot apply local changes to the incoming commit.\n" + trial.out + trial.error);
+    }
+
+    auto saved_state = [&](const std::string& stash) {
+        return checked({"rev-parse",stash+"^1",stash+"^2^{tree}",stash+"^{tree}"});
+    };
+    auto expected = saved_state(preview);
+    auto current = trim_line(checked({"stash","create","Easy Git pull preview"}));
+    if (current.empty() || saved_state(current) != expected)
+        throw std::runtime_error("Pull stopped: local changes changed during the conflict check. Try again.");
     auto previous = run({"rev-parse","--verify","refs/stash"});
     checked({"stash","push","-m","Easy Git pull backup"});
     auto id = trim_line(checked({"rev-parse","--verify","refs/stash"}));
     if (!previous.code && trim_line(previous.out)==id)
         throw std::runtime_error(first.error);
-    auto pulled = run({"pull","--ff-only","--no-rebase","--no-autostash"});
-    auto restored = run({"stash","apply","--index",id});
+    // Recheck the saved contents in case an external edit raced with stash push.
+    bool changed = saved_state(id) != expected;
+    Result pulled;
+    if (!changed) pulled = run({"merge","--ff-only","--no-autostash","--no-overwrite-ignore",target});
+    auto restored = Git(root_).run({"stash","apply","--index",id});
     if (restored.code)
-        throw std::runtime_error("Pull " + std::string(pulled.code ? "failed" : "completed") +
+        throw std::runtime_error("Pull " + std::string(changed || pulled.code ? "stopped" : "completed") +
             ", but local changes could not be restored automatically. They remain in the Easy Git pull backup stash " + id + ".\n" + restored.error);
     auto top = run({"rev-parse","--verify","refs/stash"});
     if (!top.code && trim_line(top.out)==id) checked({"stash","drop","stash@{0}"});
+    if (changed) throw std::runtime_error("Pull stopped: local changes changed during the conflict check. Try again.");
     if (pulled.code) throw std::runtime_error(pulled.error.empty() ? pulled.out : pulled.error);
 }
 std::string Git::operation_in_progress() const {

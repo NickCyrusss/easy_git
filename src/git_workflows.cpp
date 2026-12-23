@@ -306,6 +306,12 @@ void Git::delete_branch(const Ref& ref,bool force) const {
         checked({"push","--force-with-lease="+branch+":"+ref.id,"--",remote,":"+branch});
     } else throw std::runtime_error("Select a local or remote branch.");
 }
+void Git::delete_tag(const Ref& ref) const {
+    require_idle();
+    if (ref.full.rfind("refs/tags/",0) != 0 || ref.object_id.empty()) throw std::runtime_error("Select a local tag.");
+    // An annotated tag's own object ID lets Git reject a tag changed since selection.
+    checked({"update-ref","--no-deref","-d",ref.full,ref.object_id});
+}
 void Git::push() const {
     auto head = run({"symbolic-ref","--quiet","HEAD"});
     if (head.code) throw std::runtime_error("Switch to a local branch before pushing.");

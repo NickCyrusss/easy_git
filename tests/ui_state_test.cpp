@@ -42,7 +42,7 @@ void settle(App& app) {
 
 int main() {
 #ifdef _WIN32
-    fs::path base = eg::make_test_directory("easy-git-tabs-test-");
+    fs::path base = eg::make_scratch_directory("easy-git-tabs-test-");
 #else
     char pattern[] = "/tmp/easy-git-tabs-test-XXXXXX";
     char* dir = mkdtemp(pattern); if (!dir) return 1;
@@ -203,10 +203,10 @@ int main() {
         }
         a->repo.refs=std::move(real_refs); io.DisplaySize={1440,900}; frame(app);
         {
-            auto click = [&](ImVec2 pos) {
+            auto click = [&](ImVec2 pos, int button = 0) {
                 io.AddMousePosEvent(pos.x,pos.y); frame(app);
-                io.AddMouseButtonEvent(0,true); frame(app);
-                io.AddMouseButtonEvent(0,false); frame(app);
+                io.AddMouseButtonEvent(button,true); frame(app);
+                io.AddMouseButtonEvent(button,false); frame(app);
             };
             auto local_row = [&]() {
                 // LOCAL is the first visible child of the sidebar.
@@ -252,6 +252,39 @@ int main() {
             require(std::string(a->branch_search)=="main","Reopening dropdown did not focus search");
             click({100,880}); frame(app);
             a->load(root_a.string()); settle(app);
+
+            const std::string tag = "refs/tags/sidebar-test";
+            git.checked({"-c","tag.gpgSign=false","tag","sidebar-test"});
+            a->load(root_a.string()); settle(app);
+            const auto tags_id = ImHashStr("items",0,sidebar->GetID("TAGS"));
+            ImGuiWindow* tags = nullptr;
+            for (auto* window : GImGui->Windows)
+                if (window->Active && window->ParentWindow==sidebar && window->ChildId==tags_id) tags = window;
+            require(tags,"Tags sidebar list missing");
+            auto delete_tag = [&](bool confirm) {
+                click({tags->Pos.x+40,tags->Pos.y+13},1); frame(app); frame(app);
+                require(!GImGui->OpenPopupStack.empty() && GImGui->OpenPopupStack.back().Window,"Tag context menu did not open");
+                auto* menu = GImGui->OpenPopupStack.back().Window;
+                const auto& style = ImGui::GetStyle();
+                click({menu->Pos.x+menu->WindowPadding.x+20,menu->Pos.y+menu->WindowPadding.y+1.5f*menu->FontRefSize+8});
+                frame(app); frame(app);
+                auto* modal = ImGui::FindWindowByName("Confirm Git operation");
+                require(a->pending_kind=="delete tag" && a->pending_ref.full==tag && modal && modal->Active,
+                        "Delete tag menu item did not open confirmation for the tag");
+                float confirm_width = ImGui::CalcTextSize("Confirm").x + 2*style.FramePadding.x;
+                float x = modal->WindowPadding.x + (confirm ? confirm_width/2 :
+                    confirm_width + style.ItemSpacing.x + ImGui::CalcTextSize("Cancel").x/2 + style.FramePadding.x);
+                click({modal->Pos.x+x,modal->Pos.y+modal->Size.y-modal->WindowPadding.y-ImGui::GetFrameHeight()/2});
+                settle(app);
+                require(a->pending_kind.empty(),"Tag confirmation did not close");
+            };
+            delete_tag(false);
+            require(git.run({"show-ref","--verify",tag}).code==0,"Cancel deleted the tag");
+            delete_tag(true);
+            require(git.run({"show-ref","--verify",tag}).code!=0 &&
+                    std::none_of(a->repo.refs.begin(),a->repo.refs.end(),[&](const auto& ref) { return ref.full==tag; }) &&
+                    a->history_entries.front().refs.find("sidebar-test")==std::string::npos,
+                    "Confirmed tag deletion did not refresh the sidebar and graph");
         }
         snprintf(a->message,sizeof(a->message),"Draft for A"); snprintf(a->description,sizeof(a->description),"Description A");
         snprintf(b->message,sizeof(b->message),"Draft for B");
@@ -397,8 +430,15 @@ int main() {
             git_b.checked({"status","--porcelain=v1","-z"}) == status_b,"Stash apply refresh or tab isolation failed");
         // Restore this fixture's staged state for the subsequent discard tests.
         git_a.checked({"read-tree",saved.id+"^2"}); a->load(root_a.string()); settle(app);
-        a->select_commit(a->repo.commits.front()); settle(app);
+        a->select_commit(a->repo.commits.back()); settle(app);
         require(!a->stash_view && !a->workspace,"Commit selection retained stash mode");
+        require(a->selected_commit != a->repo.head_id,"HEAD highlight fixture selected HEAD");
+        auto head_background = ImGui::GetColorU32({mint.x,mint.y,mint.z,0.18f});
+        bool head_highlighted = false;
+        for (const auto* draw : ImGui::GetDrawData()->CmdLists)
+            for (const auto& vertex : draw->VtxBuffer)
+                if (vertex.col == head_background) head_highlighted = true;
+        require(head_highlighted,"Selecting another commit hid the HEAD row highlight");
 
         // A branch beyond the loaded page must be selected and scrolled into view, even from a filtered diff.
         auto first = git_a.read_commit("HEAD");
@@ -592,25 +632,32 @@ int main() {
         saved_config = eg::read_settings(restored.config_path);
         require(saved_config.ai.provider == "DeepSeek" && !saved_config.ai_profiles.count("Work Claude"),"Save did not persist custom model deletion");
         RepoTab editor;
-        editor.set_resolution("before\n<<<<<<< HEAD\nours\n||||||| base\nbase\n=======\ntheirs >>>>>>> inline\n>>>>>>> side\nafter\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> side\n");
-        require(editor.conflict_blocks().size() == 2,"Conflict editor did not parse diff3/multiple blocks");
-        editor.choose_conflict_block(2);
-        require(editor.conflict_blocks().size() == 1 && std::string(editor.resolution.data()).find("ours\ntheirs >>>>>>> inline\nafter") != std::string::npos,"Use both damaged surrounding text or kept base markers");
-        editor.choose_conflict_block(1);
-        require(std::string(editor.resolution.data()) == "before\nours\ntheirs >>>>>>> inline\nafter\nright\n","Conflict choices did not preserve context");
-        const std::string mixed="before\n<<<<<<< HEAD\nours one\nours two\n||||||| base\nbase\n=======\ntheirs one\ntheirs two\n>>>>>>> side\nafter\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> side\n";
-        editor.set_resolution(mixed); editor.conflict_number=0;
-        auto choices=editor.conflict_choices();
-        require(choices[0]==std::vector<std::string>{"ours one\n","ours two\n"} && choices[1].size()==2,"Conflict choices included base or surrounding lines");
-        editor.conflict_lines[0].insert(1); editor.conflict_lines[1].insert(0); editor.incoming_first=true;
-        editor.apply_conflict_lines();
-        require(std::string(editor.resolution.data()).rfind("before\ntheirs one\nours two\nafter\n",0)==0 && editor.conflict_blocks().size()==1 &&
-                editor.resolution_undo.back()==mixed,"Selected conflict lines damaged output or undo snapshot");
-        editor.conflict_choices(); require(editor.conflict_lines[0].empty() && editor.conflict_lines[1].empty(),"Next conflict retained old line choices");
-        editor.choose_conflict_block(1);
-        require(!eg::has_conflict_markers(editor.resolution.data()),"Resolved output kept conflict markers");
-        std::string resolved=editor.resolution.data(); editor.replace_resolution(std::string(1024*1024+1,'x'));
-        require(std::string(editor.resolution.data())==resolved && !editor.error.empty(),"Oversized conflict output was silently truncated");
+        eg::Conflict text_conflict;
+        text_conflict.exists = text_conflict.has_ours = text_conflict.has_theirs = true;
+        text_conflict.working = "before\n<<<<<<< HEAD\nours one\nours two\n||||||| base\nbase\n=======\ntheirs one\ntheirs two\n>>>>>>> side\nafter\n<<<<<<< HEAD\nleft\n=======\nright\n>>>>>>> side\n";
+        editor.begin_conflict(text_conflict);
+        require(editor.conflict_blocks.size() == 2 && !editor.can_save_conflict(),"Conflict editor did not parse diff3/multiple blocks");
+        editor.toggle_conflict_line(0,1);
+        editor.toggle_conflict_line(1,0);
+        require(std::string(editor.resolution.data()).rfind("before\nours two\ntheirs one\nafter\n",0)==0 &&
+                !editor.can_save_conflict(),"Line selections did not update output while keeping the other block unresolved");
+        editor.conflict_number=1; editor.take_conflict_block(1);
+        require(editor.can_save_conflict(),"Save did not enable after resolving both blocks");
+        editor.conflict_number=0; editor.toggle_conflict_line(0,1);
+        require(std::string(editor.resolution.data())=="before\ntheirs one\nafter\nright\n","Revisiting a block lost the other block's choice");
+        editor.undo_conflict_choice();
+        require(std::string(editor.resolution.data())=="before\nours two\ntheirs one\nafter\nright\n","Undo did not restore the line choice");
+        editor.undo_conflict_choice();
+        require(!editor.can_save_conflict(),"Undo did not restore the unresolved block");
+        editor.edit_conflict(0,[&] { editor.conflict_choices[0].incoming_first = true; });
+        editor.conflict_number=1; editor.take_conflict_block(2);
+        require(std::string(editor.resolution.data())=="before\ntheirs one\nours two\nafter\nleft\nright\n",
+                "Changing one block's line order affected another block");
+        text_conflict.has_theirs=false;
+        editor.begin_conflict(text_conflict); editor.take_conflict_file(1);
+        require(editor.conflict_deletes_file() && editor.can_save_conflict(),"Whole incoming deletion was not previewed");
+        editor.undo_conflict_choice();
+        require(!editor.can_save_conflict(),"Undo did not restore the merge after selecting a whole version");
         editor.set_detail("diff --git a/file b/file\n@@ -1,2 +1,2 @@\n-old\n+new\n same\n");
         editor.pick_line(2,false,false);
         require(editor.selected_lines.size() == 2,"Selecting old line did not include replacement");
@@ -770,6 +817,7 @@ int main() {
         restored.tabs[0]->generate_message();
         while (restored.busy()) { frame(restored); std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
         require(std::string(restored.tabs[0]->message) == "Keep existing draft" && !restored.tabs[0]->error.empty(),"Failed AI request overwrote draft");
+        restored.tabs[0]->error.clear(); frame(restored);
         {
             App switching;
             switching.open_repository(root_a.string()); switching.open_repository(root_b.string()); settle(switching);
@@ -870,6 +918,48 @@ int main() {
             require(tab.error.empty() && tab.status=="Keep status","Failed silent fetch opened an error or changed status");
             tab.silent_fetch(601); require(!tab.fetch_job.valid(),"Failed fetch retried too quickly");
             tab.pending_kind="confirmation"; tab.silent_fetch(900); require(!tab.fetch_job.valid(),"Fetch started during confirmation");
+        }
+        {
+            auto path = base/"conflict editor";
+            fs::create_directory(path);
+            eg::Git git(path.string());
+            git.checked({"init","--initial-branch=main"});
+            git.checked({"config","user.name","Conflict Test"});
+            git.checked({"config","user.email","conflict@example.invalid"});
+            git.checked({"config","commit.gpgsign","false"});
+            auto commit_file = [&](const char* text) {
+                std::ofstream(path/"file.txt") << text << '\n';
+                git.stage({"file.txt"}); git.commit(text);
+            };
+            commit_file("base"); git.checked({"switch","-c","topic"}); commit_file("incoming");
+            git.checked({"switch","main"}); commit_file("current");
+            require(git.run({"merge","topic"}).code!=0,"Merge fixture did not conflict");
+            restored.open_repository(path.string());
+            io.DisplaySize = {1080,720}; settle(restored);
+            auto* tab = restored.find(restored.active);
+            require(tab && tab->repo.operation=="merge" && tab->file_lists[0].empty() && tab->file_lists[1].empty(),
+                    "Conflict appeared in a normal staging list");
+            ImGuiWindow* list = nullptr;
+            for (auto* window : GImGui->Windows)
+                if (window->Active && std::string(window->Name).find("/conflicts_")!=std::string::npos) list = window;
+            require(list,"Conflicted files list did not appear");
+            io.AddMousePosEvent(list->Pos.x+30,list->Pos.y+13); frame(restored);
+            io.AddMouseButtonEvent(1,true); frame(restored);
+            io.AddMouseButtonEvent(1,false); frame(restored); frame(restored); frame(restored);
+            require(!GImGui->OpenPopupStack.empty() && GImGui->OpenPopupStack.back().Window,"Conflict file menu did not open");
+            auto* menu = GImGui->OpenPopupStack.back().Window;
+            io.AddMousePosEvent(menu->Pos.x+menu->WindowPadding.x+20,menu->Pos.y+menu->WindowPadding.y+2.5f*menu->FontRefSize+16);
+            frame(restored);
+            io.AddMouseButtonEvent(0,true); frame(restored);
+            io.AddMouseButtonEvent(0,false); settle(restored);
+            auto* modal = ImGui::FindWindowByName("Resolve conflict");
+            require(modal && modal->Active && tab->whole_conflict_side==1 && std::string(tab->resolution.data())=="incoming\n" &&
+                    !git.checked({"ls-files","-u"}).empty(),"Take Incoming did not preview the version before saving");
+            ImGui::ActivateItemByID(modal->GetID("Save and mark resolved"));
+            settle(restored);
+            require(!tab->conflict_open && tab->conflict_error.empty() && git.checked({"ls-files","-u"}).empty() &&
+                    git.checked({"show",":file.txt"})=="incoming\n" && git.operation_in_progress()=="merge",
+                    "Saving the incoming version did not stage it and leave the merge ready to continue");
         }
         restored.shutdown(); ImGui::DestroyContext(); eg::remove_tree(base); return 0;
     } catch (const std::exception& e) {

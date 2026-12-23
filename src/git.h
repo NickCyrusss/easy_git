@@ -29,10 +29,10 @@ struct Commit {
     std::vector<std::string> parents;
 };
 struct FileRevision { Commit commit; File file; };
-struct Ref { std::string full, name, id; };
+struct Ref { std::string full, name, id, object_id = {}; };
 struct Stash { std::string ref, id, subject, author, date, parent; };
 struct Snapshot {
-    std::string root, branch, operation;
+    std::string root, branch, operation, head_id;
     bool has_head = false, more = false;
     std::vector<File> files;
     std::vector<Commit> commits;
@@ -90,6 +90,7 @@ public:
     static void clone(const std::string& url, const std::string& destination, std::shared_ptr<std::atomic_bool> cancel = {});
     static void initialize(const std::string& destination, const std::string& branch);
     void delete_branch(const Ref& ref, bool force = false) const;
+    void delete_tag(const Ref& ref) const;
     void push() const;
     PushTarget push_target() const;
     void force_push(const PushTarget& target) const;

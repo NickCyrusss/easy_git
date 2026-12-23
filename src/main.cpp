@@ -373,6 +373,7 @@ struct JobResult {
     eg::CommitMessage generated;
     std::string original_summary, original_description;
     eg::Conflict conflict;
+    int conflict_side = -1;
     eg::PushTarget push;
     bool conflict_selection = false, push_selection = false;
     std::string created_path;
@@ -401,16 +402,30 @@ struct RepoTab {
     std::set<int> selected_lines;
     int line_anchor = -1, open_mode = 0, conflict_number = 0;
     char clone_url[4096] = {}, initial_branch[256] = "main";
-    eg::Ref pending_branch;
+    eg::Ref pending_ref;
     eg::PushTarget pending_push;
     eg::Conflict conflict;
     std::vector<char> resolution;
-    std::string binary_resolution;
-    std::array<std::set<int>,2> conflict_lines;
-    std::string conflict_selection_key;
-    bool incoming_first = false;
-    std::vector<std::string> resolution_undo;
-    bool conflict_open = false, resolving_conflict = false, remove_resolution = false, binary_chosen = false;
+    struct ConflictBlock {
+        size_t begin, end;
+        std::array<std::vector<std::string>,2> lines;
+        size_t output_begin = 0;
+    };
+    struct ConflictChoice {
+        std::array<std::vector<bool>,2> included;
+        bool resolved = false, incoming_first = false;
+    };
+    struct ConflictEdit {
+        int block, whole_side;
+        ConflictChoice choice;
+    };
+    std::vector<ConflictBlock> conflict_blocks;
+    std::vector<ConflictChoice> conflict_choices;
+    std::vector<ConflictEdit> resolution_undo;
+    std::string conflict_error;
+    int whole_conflict_side = -1;
+    bool manual_resolution = false, conflict_scroll_reset = false;
+    bool conflict_open = false, resolving_conflict = false;
     bool just_opened = false, show_diff = false, tree_view = false;
     std::string requested_open, commit_body;
     eg::Commit viewed_commit;
@@ -490,8 +505,8 @@ struct RepoTab {
             const auto& files = kind == 2 ? changed_files : repo.files;
             for (int i = 0; i < int(files.size()); ++i) {
                 const auto& f = files[i];
-                if (kind == 0 && !f.unstaged()) continue;
-                if (kind == 1 && !f.staged()) continue;
+                if (kind == 0 && (!f.unstaged() || f.conflicted())) continue;
+                if (kind == 1 && (!f.staged() || f.conflicted())) continue;
                 if (file_search[0] && f.path.find(file_search) == std::string::npos &&
                     f.original.find(file_search) == std::string::npos) continue;
                 list.push_back(i);
@@ -546,7 +561,7 @@ struct RepoTab {
     }
     std::vector<eg::File> discard_targets() const {
         auto files = chosen_files(0);
-        if (!has_file_selection()) for (const auto& file : repo.files) if (file.unstaged()) files.push_back(file);
+        if (!has_file_selection()) for (const auto& file : repo.files) if (file.unstaged() && !file.conflicted()) files.push_back(file);
         return files;
     }
     void return_to_graph() {
@@ -709,12 +724,16 @@ struct RepoTab {
             if (!r.created_path.empty()) { requested_open = r.created_path; status = r.message; return; }
             if (r.push_selection) { pending_push = std::move(r.push); pending_kind = "force push"; hard_confirm = false; return; }
             if (r.conflict_selection) {
-                conflict = std::move(r.conflict); set_resolution(conflict.working);
-                conflict_lines = {}; conflict_selection_key.clear(); resolution_undo.clear(); incoming_first = false;
-                conflict_number = 0; remove_resolution = false; binary_chosen = false; conflict_open = true;
+                begin_conflict(std::move(r.conflict));
+                if (r.conflict_side >= 0) take_conflict_file(r.conflict_side);
                 status = "Resolve conflict: " + conflict.path; return;
             }
-            if (resolving_conflict) { resolving_conflict = false; if (r.error.empty()) conflict_open = false; }
+            if (resolving_conflict) {
+                resolving_conflict = false;
+                conflict_open = !r.error.empty();
+                conflict_error = std::move(r.error);
+                r.error.clear();
+            }
             if (r.ai_generated) {
                 if (r.original_summary != message || r.original_description != description)
                     throw std::runtime_error("Commit draft changed during AI generation. Generate again to replace the current draft.");
@@ -831,14 +850,22 @@ struct RepoTab {
             r.detail = stash.subject; r.message = "Previewing " + stash.subject; return r;
         });
     }
+    void open_conflict(const eg::File& file,int side = -1) {
+        if (!ready()) return;
+        auto root = repo.root; auto stop = cancel;
+        launch("Reading conflict...",[root,stop,file,side] {
+            JobResult r; r.conflict = eg::Git(root,stop).read_conflict(file);
+            r.conflict_selection = true; r.conflict_side = side; return r;
+        });
+    }
     void select_file(const eg::File& file, bool staged) {
         if (busy()) return;
+        if (workspace && file.conflicted()) { open_conflict(file); return; }
         selected_file = file.path; selected_staged = staged; show_diff = true; set_detail("");
         auto root = repo.root; auto stop = cancel; bool working = workspace; auto commit = viewed_commit;
         bool saved = stash_view; auto stash = viewed_stash;
         launch("Loading diff...", [root, stop, file, staged, working, commit, saved, stash] {
             eg::Git git(root, stop); JobResult r;
-            if (working && file.conflicted()) { r.conflict = git.read_conflict(file); r.conflict_selection = true; return r; }
             r.detail = working ? git.diff(file, staged) : saved ? git.stash_diff(stash,file) : git.commit_diff(commit, file);
             r.message = "Viewing " + visible_path(file.path); return r;
         });
@@ -1030,7 +1057,10 @@ struct RepoTab {
                 }
                 if ((prefix == "refs/heads/" || prefix == "refs/remotes/") &&
                     ImGui::MenuItem("Delete branch...",nullptr,false,idle() && !current && ref.name.find("/HEAD") == std::string::npos)) {
-                    pending_branch = ref; pending_kind = "delete branch"; hard_confirm = false;
+                    pending_ref = ref; pending_kind = "delete branch"; hard_confirm = false;
+                }
+                if (prefix == "refs/tags/" && ImGui::MenuItem("Delete tag...",nullptr,false,idle())) {
+                    pending_ref = ref; pending_kind = "delete tag";
                 }
                 if (current && ImGui::MenuItem("Force push with lease...",nullptr,false,ready())) prepare_force_push();
                 if (ImGui::MenuItem("Copy reference")) ImGui::SetClipboardText(ref.full.c_str());
@@ -1208,8 +1238,10 @@ struct RepoTab {
                 int i = matches[n]; const auto& c = history_entries[i];
                 auto saved = std::find_if(repo.stashes.begin(),repo.stashes.end(),[&](const auto& s) { return s.id == c.id && s.ref == c.refs; });
                 const eg::Stash* stash = saved == repo.stashes.end() ? nullptr : &*saved;
+                bool is_head = !stash && c.id == repo.head_id;
                 ImGui::PushID(stash ? stash->ref.c_str() : c.id.c_str());
                 ImGui::TableNextRow(0,row_height);
+                if (is_head) ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0,ImGui::GetColorU32({mint.x,mint.y,mint.z,0.18f}));
                 int col = 0;
                 if (!search[0]) {
                     ImGui::TableSetColumnIndex(col++);
@@ -1235,6 +1267,7 @@ struct RepoTab {
                     end_context_menu();
                 }
                 auto* draw = ImGui::GetWindowDrawList();
+                if (is_head) draw->AddRectFilled({p.x-5,p.y+4},{p.x-2,p.y+row_height-4},ImGui::GetColorU32(mint),1);
                 float offset = 0;
                 if (stash || !c.refs.empty()) {
                     std::string ref = stash ? "STASH" : c.refs;
@@ -1329,150 +1362,270 @@ struct RepoTab {
         pending_files = {*found}; pending_diff = detail; pending_diff_lines = eg::expand_line_selection(detail,selection);
         pending_kind = hunk ? "discard hunk" : "discard lines";
     }
-    void set_resolution(const std::string& text) {
-        resolution.assign(1024*1024+1,0);
-        std::copy_n(text.data(),std::min(text.size(),resolution.size()-1),resolution.data());
-    }
-    struct ConflictBlock { size_t begin, ours, base, divider, theirs, closing, end; };
-    std::vector<ConflictBlock> conflict_blocks() const {
-        std::string text(resolution.empty() ? "" : resolution.data()); std::vector<ConflictBlock> blocks;
-        auto marker = [&](const char* token,size_t start) {
-            for (auto pos = text.find(token,start); pos != std::string::npos; pos = text.find(token,pos+1))
-                if (pos == 0 || text[pos-1] == '\n') return pos;
-            return std::string::npos;
-        };
-        size_t pos = 0;
-        while ((pos = marker("<<<<<<<",pos)) != std::string::npos) {
-            auto ours = text.find('\n',pos), divider = marker("=======",pos), end = marker(">>>>>>>",pos);
-            if (ours == std::string::npos || divider == std::string::npos || end == std::string::npos || divider > end) break;
-            auto theirs = text.find('\n',divider), after = text.find('\n',end), base = marker("|||||||",ours);
-            if (theirs == std::string::npos) break;
-            blocks.push_back({pos,ours+1,base < divider ? base : divider,divider,theirs+1,end,after == std::string::npos ? text.size() : after+1});
-            pos = blocks.back().end;
-        }
-        return blocks;
-    }
-    void choose_conflict_block(int choice) {
-        auto blocks = conflict_blocks(); if (blocks.empty()) return;
-        auto block = blocks[std::min(conflict_number,int(blocks.size())-1)]; std::string text(resolution.data());
-        auto closing = block.closing;
-        auto ours = text.substr(block.ours,block.base-block.ours), theirs = text.substr(block.theirs,closing-block.theirs);
-        text.replace(block.begin,block.end-block.begin,choice == 0 ? ours : choice == 1 ? theirs : incoming_first ? theirs+ours : ours+theirs);
-        replace_resolution(text);
-    }
-    void replace_resolution(const std::string& text) {
-        if (text.size()>1024*1024) { error="Resolution exceeds 1 MiB."; return; }
-        if (resolution_undo.size()==16) resolution_undo.erase(resolution_undo.begin());
-        resolution_undo.emplace_back(resolution.data());
-        set_resolution(text); conflict_selection_key.clear(); conflict_lines = {};
-    }
-    std::array<std::vector<std::string>,2> conflict_choices() {
-        std::array<std::vector<std::string>,2> result;
-        auto blocks=conflict_blocks(); if (blocks.empty()) return result;
-        conflict_number=std::clamp(conflict_number,0,int(blocks.size())-1);
-        auto b=blocks[conflict_number]; std::string text(resolution.data());
-        auto key=std::to_string(b.begin)+":"+text.substr(b.begin,b.end-b.begin);
-        if (key!=conflict_selection_key) { conflict_lines={}; conflict_selection_key=std::move(key); }
-        for (int side=0;side<2;++side) {
-            size_t start=side==0 ? b.ours : b.theirs, end=side==0 ? b.base : b.closing;
-            while (start<end) {
-                auto newline=text.find('\n',start);
-                size_t next=newline==std::string::npos ? end : std::min(end,newline+1);
-                result[side].push_back(text.substr(start,next-start)); start=next;
+    void begin_conflict(eg::Conflict loaded) {
+        conflict = std::move(loaded);
+        resolution.resize(1024*1024+1);
+        conflict_blocks.clear();
+        conflict_choices.clear();
+        resolution_undo.clear();
+        conflict_number = 0;
+        whole_conflict_side = -1;
+        manual_resolution = false;
+        conflict_scroll_reset = true;
+        conflict_open = true;
+        conflict_error.clear();
+
+        if (!conflict.binary) {
+            constexpr auto missing = std::string::npos;
+            size_t begin = missing, ours = 0, base = missing, divider = missing, theirs = 0;
+            const auto& text = conflict.working;
+            for (size_t pos = 0; pos < text.size();) {
+                size_t next = text.find('\n',pos);
+                next = next == missing ? text.size() : next+1;
+                if (text.compare(pos,7,"<<<<<<<")==0) {
+                    begin = pos; ours = next; base = divider = missing;
+                } else if (begin != missing && divider == missing && text.compare(pos,7,"|||||||")==0) {
+                    base = pos;
+                } else if (begin != missing && divider == missing && text.compare(pos,7,"=======")==0) {
+                    divider = pos; theirs = next;
+                } else if (begin != missing && divider != missing && text.compare(pos,7,">>>>>>>")==0) {
+                    ConflictBlock block{begin,next,{}};
+                    auto add_lines = [&](int side,size_t first,size_t last) {
+                        while (first < last) {
+                            auto newline = text.find('\n',first);
+                            size_t end = newline < last ? newline+1 : last;
+                            block.lines[side].push_back(text.substr(first,end-first)); first = end;
+                        }
+                    };
+                    add_lines(0,ours,std::min(base,divider));
+                    add_lines(1,theirs,pos);
+                    ConflictChoice choice;
+                    for (int side=0;side<2;++side) choice.included[side].resize(block.lines[side].size());
+                    conflict_blocks.push_back(std::move(block));
+                    conflict_choices.push_back(std::move(choice));
+                    begin = missing;
+                }
+                pos = next;
             }
         }
-        return result;
+        build_conflict_output();
     }
-    void apply_conflict_lines() {
-        auto choices=conflict_choices(); auto blocks=conflict_blocks();
-        if (blocks.empty() || (conflict_lines[0].empty() && conflict_lines[1].empty())) return;
-        std::string replacement;
-        for (int turn=0;turn<2;++turn) {
-            int side=incoming_first ? 1-turn : turn;
-            for (int i : conflict_lines[side]) if (i>=0 && i<int(choices[side].size())) replacement+=choices[side][i];
+    bool build_conflict_output() {
+        std::string output;
+        if (whole_conflict_side >= 0) {
+            if (!conflict.binary) output = whole_conflict_side == 0 ? conflict.ours : conflict.theirs;
+        } else if (!conflict.binary) {
+            size_t start = 0;
+            for (size_t i=0;i<conflict_blocks.size();++i) {
+                auto& block = conflict_blocks[i]; const auto& choice = conflict_choices[i];
+                output.append(conflict.working,start,block.begin-start);
+                block.output_begin = output.size();
+                if (!choice.resolved) output.append(conflict.working,block.begin,block.end-block.begin);
+                else for (int turn=0;turn<2;++turn) {
+                    int side = choice.incoming_first ? 1-turn : turn;
+                    for (size_t line=0;line<block.lines[side].size();++line)
+                        if (choice.included[side][line]) output += block.lines[side][line];
+                }
+                start = block.end;
+            }
+            output.append(conflict.working,start,std::string::npos);
         }
-        auto block=blocks[conflict_number]; std::string text(resolution.data());
-        text.replace(block.begin,block.end-block.begin,replacement); replace_resolution(text);
+        if (output.size() >= resolution.size()) {
+            conflict_error = "Output exceeds 1 MiB. Choose fewer lines.";
+            return false;
+        }
+        std::copy(output.begin(),output.end(),resolution.begin());
+        resolution[output.size()] = '\0';
+        return true;
+    }
+    void restore_conflict_edit(ConflictEdit edit) {
+        whole_conflict_side = edit.whole_side;
+        if (edit.block >= 0) {
+            conflict_choices[edit.block] = std::move(edit.choice);
+            if (conflict_number != edit.block) conflict_scroll_reset = true;
+            conflict_number = edit.block;
+        }
+    }
+    void edit_conflict(int block,const std::function<void()>& change) {
+        ConflictEdit before{block,whole_conflict_side,
+            block < 0 ? ConflictChoice{} : conflict_choices[block]};
+        change();
+        if (!build_conflict_output()) {
+            restore_conflict_edit(std::move(before));
+            build_conflict_output();
+            return;
+        }
+        conflict_error.clear();
+        if (resolution_undo.size()==16) resolution_undo.erase(resolution_undo.begin());
+        resolution_undo.push_back(std::move(before));
+    }
+    void take_conflict_file(int side) {
+        edit_conflict(-1,[&] { whole_conflict_side = side; });
+        conflict_scroll_reset = true;
+    }
+    void take_conflict_block(int side) {
+        edit_conflict(conflict_number,[&] {
+            auto& choice = conflict_choices[conflict_number];
+            for (int version=0;version<2;++version)
+                std::fill(choice.included[version].begin(),choice.included[version].end(),side==version || side==2);
+            choice.resolved = true;
+        });
+    }
+    void toggle_conflict_line(int side,int line) {
+        edit_conflict(conflict_number,[&] {
+            auto& choice = conflict_choices[conflict_number];
+            auto& lines = choice.included[side];
+            lines[line] = !lines[line];
+            choice.resolved = std::any_of(choice.included[0].begin(),choice.included[0].end(),[](bool selected) { return selected; }) ||
+                              std::any_of(choice.included[1].begin(),choice.included[1].end(),[](bool selected) { return selected; });
+        });
+    }
+    void undo_conflict_choice() {
+        restore_conflict_edit(std::move(resolution_undo.back()));
+        resolution_undo.pop_back();
+        build_conflict_output();
+        conflict_error.clear();
+        conflict_scroll_reset = true;
+    }
+    bool conflict_deletes_file() const {
+        return whole_conflict_side==0 ? !conflict.has_ours : whole_conflict_side==1 && !conflict.has_theirs;
+    }
+    bool can_save_conflict() const {
+        return !resolving_conflict && (conflict_deletes_file() ||
+            (conflict.binary ? whole_conflict_side>=0 : (!conflict_blocks.empty() || manual_resolution || whole_conflict_side>=0) &&
+                !resolution.empty() && !eg::has_conflict_markers(resolution.data())));
+    }
+    void save_conflict() {
+        if (!ready() || !can_save_conflict()) return;
+        auto saved = conflict;
+        bool remove = conflict_deletes_file();
+        auto output = conflict.binary && !remove ? (whole_conflict_side==0 ? conflict.ours : conflict.theirs) : std::string(resolution.data());
+        mutate("Resolve conflict",[saved,output,remove](const eg::Git& git) { git.save_resolution(saved,output,remove); });
+        resolving_conflict = true;
+        conflict_error.clear();
     }
     void conflict_dialog() {
         if (conflict_open && !ImGui::IsPopupOpen("Resolve conflict")) ImGui::OpenPopup("Resolve conflict");
         auto size = ImGui::GetMainViewport()->WorkSize;
-        ImGui::SetNextWindowSize({std::min(1280.0f,size.x-40),std::min(850.0f,size.y-50)},ImGuiCond_Appearing);
+        ImGui::SetNextWindowSize({std::min(1320.0f,size.x-40),size.y-50},ImGuiCond_Appearing);
         if (!ImGui::BeginPopupModal("Resolve conflict",nullptr)) return;
         if (!conflict_open) { ImGui::CloseCurrentPopup(); ImGui::EndPopup(); return; }
+
         ImGui::TextWrapped("%s",visible_path(conflict.path).c_str());
-        label("Compare versions, choose lines or blocks, then review the output.");
-        if (repo.operation == "rebase") ImGui::TextWrapped("Rebase: Current is the rebased base; Incoming is the commit being replayed.");
+        if (repo.operation == "rebase") label("Current is the rebased base. Incoming is the commit being replayed.");
+        ImGui::Separator();
         ImGui::BeginDisabled(busy());
-        auto blocks=conflict_blocks();
-        if (!blocks.empty() && !conflict.binary && !remove_resolution) {
-            conflict_number=std::clamp(conflict_number,0,int(blocks.size())-1);
+        if (!conflict_blocks.empty()) {
+            int previous = conflict_number;
             if (button("< Previous",conflict_number>0)) --conflict_number;
-            ImGui::SameLine(); if (button("Next >",conflict_number+1<int(blocks.size()))) ++conflict_number;
-            if (!ImGui::GetIO().WantTextInput) {
+            ImGui::SameLine();
+            if (button("Next >",conflict_number+1<int(conflict_blocks.size()))) ++conflict_number;
+            if (!ImGui::GetIO().WantTextInput && !busy()) {
                 if (ImGui::IsKeyPressed(ImGuiKey_UpArrow) && conflict_number>0) --conflict_number;
-                if (ImGui::IsKeyPressed(ImGuiKey_DownArrow) && conflict_number+1<int(blocks.size())) ++conflict_number;
+                if (ImGui::IsKeyPressed(ImGuiKey_DownArrow) && conflict_number+1<int(conflict_blocks.size())) ++conflict_number;
             }
-            ImGui::SameLine(); ImGui::Text("Conflict %d / %zu",conflict_number+1,blocks.size());
+            conflict_scroll_reset |= previous != conflict_number;
+            ImGui::SameLine();
+            ImGui::Text("Block %d / %zu",conflict_number+1,conflict_blocks.size());
+            ImGui::SameLine();
+            auto remaining = std::count_if(conflict_choices.begin(),conflict_choices.end(),[](const auto& choice) { return !choice.resolved; });
+            if (manual_resolution || whole_conflict_side>=0) label("Reviewing output");
+            else ImGui::TextColored(remaining ? red : mint,"%zu unresolved",size_t(remaining));
         }
-        auto choices=conflict_choices();
-        float source_height=std::clamp(ImGui::GetContentRegionAvail().y*0.38f,100.0f,250.0f);
+        float height = std::clamp(ImGui::GetContentRegionAvail().y*0.43f,95.0f,285.0f);
         if (ImGui::BeginTable("versions",2,ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_Resizable)) {
             for (int side=0;side<2;++side) {
                 ImGui::TableNextColumn(); ImGui::PushID(side);
-                const auto& content=side==0 ? conflict.ours : conflict.theirs;
-                bool exists=side==0 ? conflict.has_ours : conflict.has_theirs;
-                ImGui::TextColored(side==0 ? mint : ImVec4(0.45f,0.65f,0.95f,1),"%s",side==0 ? "CURRENT / ours" : "INCOMING / theirs");
-                if (button(exists ? "Use entire file" : "Accept deletion")) {
-                    replace_resolution(content); remove_resolution=!exists; binary_chosen=true; binary_resolution=content;
-                }
+                bool exists = side==0 ? conflict.has_ours : conflict.has_theirs;
+                ImVec4 accent = side==0 ? mint : ImGui::ColorConvertU32ToFloat4(lane_colors[3]);
+                ImGui::TextColored(accent,"%s",side==0 ? "CURRENT" : "INCOMING");
+                ImGui::SameLine(); label(side==0 ? "(ours)" : "(theirs)");
+                if (button(exists ? "Take entire file" : "Accept deletion",!manual_resolution)) take_conflict_file(side);
                 ImGui::SameLine();
-                if (button("Take block",!blocks.empty() && !conflict.binary && !remove_resolution)) choose_conflict_block(side);
-                ImGui::BeginChild("source",{0,source_height},ImGuiChildFlags_Borders,ImGuiWindowFlags_HorizontalScrollbar);
+                if (button("Take block",!conflict_blocks.empty() && !manual_resolution && whole_conflict_side<0)) take_conflict_block(side);
+                if (conflict_scroll_reset) ImGui::SetNextWindowScroll({0,0});
+                ImGui::BeginChild("source",{0,height},ImGuiChildFlags_Borders,ImGuiWindowFlags_HorizontalScrollbar);
                 if (!exists) label("Deleted in this version");
-                else if (conflict.binary) label("Binary file: choose an entire version");
+                else if (conflict.binary) label("Binary file");
                 else {
                     ImGui::PushFont(mono_font,13 * diff_font_scale);
-                    if (!blocks.empty() && !remove_resolution) {
-                        for (int i=0;i<int(choices[side].size());++i) {
-                            ImGui::PushID(i); bool selected=conflict_lines[side].count(i);
-                            if (ImGui::Checkbox("##include",&selected)) {
-                                if (selected) conflict_lines[side].insert(i); else conflict_lines[side].erase(i);
-                            }
+                    if (!conflict_blocks.empty()) {
+                        const auto& block = conflict_blocks[conflict_number];
+                        const auto& lines = block.lines[side];
+                        if (lines.empty()) label("No lines in this block");
+                        ImGui::BeginDisabled(manual_resolution || whole_conflict_side>=0);
+                        ImGuiListClipper clipper; clipper.Begin(int(lines.size()));
+                        while (clipper.Step()) for (int i=clipper.DisplayStart;i<clipper.DisplayEnd;++i) {
+                            ImGui::PushID(i);
+                            bool included = conflict_choices[conflict_number].included[side][i];
+                            ImGui::PushStyleColor(ImGuiCol_CheckMark,accent);
+                            if (ImGui::Checkbox("##include",&included)) toggle_conflict_line(side,i);
+                            ImGui::PopStyleColor();
                             ImGui::SameLine(); ImGui::TextColored(muted,"%3d",i+1); ImGui::SameLine();
-                            auto line=choices[side][i]; if (!line.empty() && line.back()=='\n') line.pop_back();
-                            ImGui::TextUnformatted(line.c_str()); ImGui::PopID();
+                            const auto& line = lines[i];
+                            auto end = line.find_last_not_of("\r\n");
+                            ImGui::TextUnformatted(line.data(),line.data()+(end==std::string::npos ? 0 : end+1));
+                            ImGui::PopID();
                         }
-                        if (choices[side].empty()) label("No lines on this side of the conflict");
-                    } else ImGui::TextUnformatted(content.c_str());
+                        ImGui::EndDisabled();
+                    } else ImGui::TextUnformatted((side==0 ? conflict.ours : conflict.theirs).c_str());
                     ImGui::PopFont();
                 }
                 ImGui::EndChild(); ImGui::PopID();
             }
             ImGui::EndTable();
         }
-        if (!conflict.binary && !remove_resolution) {
-            if (button("Apply selected lines",!conflict_lines[0].empty() || !conflict_lines[1].empty())) apply_conflict_lines();
-            ImGui::SameLine(); if (button("Take both blocks",!conflict_blocks().empty())) choose_conflict_block(2);
-            ImGui::SameLine(); ImGui::Checkbox("Incoming first",&incoming_first);
+        if (!conflict_blocks.empty()) {
+            bool picking = !manual_resolution && whole_conflict_side < 0;
+            if (button("Take both",picking)) take_conflict_block(2);
+            ImGui::SameLine(); if (button("Reset block",picking && conflict_choices[conflict_number].resolved))
+                edit_conflict(conflict_number,[&] {
+                    auto& choice = conflict_choices[conflict_number];
+                    for (auto& lines : choice.included) std::fill(lines.begin(),lines.end(),false);
+                    choice.resolved = false;
+                });
             ImGui::SameLine();
-            if (button("Undo choice",!resolution_undo.empty())) {
-                auto previous=std::move(resolution_undo.back()); resolution_undo.pop_back();
-                set_resolution(previous); conflict_selection_key.clear(); conflict_lines={};
-            }
-            bool unresolved=eg::has_conflict_markers(resolution.data());
-            ImGui::TextColored(unresolved ? ImVec4(0.9f,0.65f,0.3f,1) : mint,"OUTPUT - %s",unresolved ? "unresolved conflicts remain" : "ready to save");
-            ImGui::PushFont(mono_font,14 * diff_font_scale);
-            ImGui::InputTextMultiline("##resolution",resolution.data(),resolution.size(),{-1,std::max(70.0f,ImGui::GetContentRegionAvail().y-58)},ImGuiInputTextFlags_AllowTabInput);
-            ImGui::PopFont();
-        } else ImGui::TextUnformatted(remove_resolution ? "Output: delete this file" : binary_chosen ? "Output: selected binary version" : "Choose a whole version for the output.");
-        bool can_save=remove_resolution || (conflict.binary ? binary_chosen : !eg::has_conflict_markers(resolution.data()));
-        if (button("Save and mark resolved",can_save)) {
-            auto saved=conflict; bool remove=remove_resolution;
-            auto result=conflict.binary ? binary_resolution : std::string(resolution.data());
-            mutate("Resolve conflict",[saved,result,remove](const eg::Git& git) { git.save_resolution(saved,result,remove); });
-            resolving_conflict=true;
+            auto& choice = conflict_choices[conflict_number];
+            bool reverse = choice.incoming_first;
+            ImGui::BeginDisabled(!picking);
+            if (ImGui::Checkbox("Incoming first",&reverse)) edit_conflict(conflict_number,[&] { choice.incoming_first = reverse; });
+            ImGui::EndDisabled();
         }
+        if (!conflict_blocks.empty()) ImGui::SameLine();
+        if (button("Undo choice",!manual_resolution && !resolution_undo.empty())) undo_conflict_choice();
+        bool focus_output = false;
+        if (!conflict.binary && !conflict_deletes_file()) {
+            ImGui::SameLine();
+            if (button(manual_resolution ? "Discard manual edits" : "Edit output")) {
+                manual_resolution = !manual_resolution;
+                if (!manual_resolution) { build_conflict_output(); conflict_scroll_reset = true; }
+                else focus_output = true;
+            }
+        }
+        if (!conflict_error.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text,red);
+            ImGui::TextWrapped("%s",conflict_error.c_str());
+            ImGui::PopStyleColor();
+        }
+        bool can_save = can_save_conflict();
+        ImGui::TextColored(can_save ? mint : muted,"%s",can_save ? "OUTPUT / ready to save" : "OUTPUT");
+        if (conflict_deletes_file()) label("The file will be deleted when saved.");
+        else if (conflict.binary) label(whole_conflict_side<0 ? "Choose a version to resolve this file." : "The selected binary version will be saved.");
+        else {
+            ImGui::PushFont(mono_font,14 * diff_font_scale);
+            if (!manual_resolution && conflict_scroll_reset) {
+                auto line = whole_conflict_side < 0 && !conflict_blocks.empty() ?
+                    std::count(resolution.data(),resolution.data()+conflict_blocks[conflict_number].output_begin,'\n') : 0;
+                ImGui::SetNextWindowScroll({0,float(line > 2 ? line-2 : 0)*ImGui::GetTextLineHeight()});
+            }
+            if (focus_output) ImGui::SetKeyboardFocusHere();
+            ImGui::InputTextMultiline(manual_resolution ? "##edit_resolution" : "##resolution",resolution.data(),resolution.size(),
+                {-1,std::max(70.0f,ImGui::GetContentRegionAvail().y-44)},manual_resolution ?
+                    ImGuiInputTextFlags_AllowTabInput : ImGuiInputTextFlags_ReadOnly);
+            ImGui::PopFont();
+        }
+        conflict_scroll_reset = false;
+        if (button("Save and mark resolved",can_save_conflict())) save_conflict();
         ImGui::SameLine(); if (button("Cancel")) { conflict_open=false; ImGui::CloseCurrentPopup(); }
         ImGui::EndDisabled(); ImGui::EndPopup();
     }
@@ -1751,7 +1904,7 @@ struct RepoTab {
         bool staged = kind == 1;
         const auto& files = kind == 2 ? changed_files : repo.files;
         int total = kind == 2 ? int(files.size()) : int(std::count_if(files.begin(),files.end(),[&](const auto& f) {
-            return staged ? f.staged() : f.unstaged();
+            return !f.conflicted() && (staged ? f.staged() : f.unstaged());
         }));
         ImGui::PushID(kind);
         auto p = ImGui::GetCursorScreenPos(); float width = ImGui::GetContentRegionAvail().x;
@@ -1774,11 +1927,19 @@ struct RepoTab {
             auto action = chosen.empty() ? std::string(all_action) : (staged ? "Unstage (" : "Stage (") + std::to_string(chosen.size()) + ")";
             if (button(action.c_str(),ready() && total > 0,{size,25})) {
                 if (!chosen.empty()) change_files(chosen,staged);
-                else if (!staged) command("Stage all",{"add","--all","--","."});
+                else if (!staged) {
+                    if (std::none_of(repo.files.begin(),repo.files.end(),[](const auto& f) { return f.conflicted(); }))
+                        command("Stage all",{"add","--all","--","."});
+                    else {
+                        std::vector<eg::File> changes;
+                        for (const auto& file : repo.files) if (file.unstaged() && !file.conflicted()) changes.push_back(file);
+                        change_files(std::move(changes),false);
+                    }
+                }
                 else {
                     auto changes = repo.files; bool head = repo.has_head;
                     mutate("Unstage all",[changes,head](const eg::Git& git) {
-                        for (const auto& f : changes) if (f.staged()) git.unstage(f,head);
+                        for (const auto& f : changes) if (f.staged() && !f.conflicted()) git.unstage(f,head);
                     });
                 }
             }
@@ -1801,6 +1962,37 @@ struct RepoTab {
         }
         ImGui::Separator(); ImGui::PopID();
     }
+    void conflicted_files() {
+        std::vector<const eg::File*> files;
+        for (const auto& file : repo.files) if (file.conflicted()) files.push_back(&file);
+        if (files.empty()) return;
+        auto heading = "Conflicted files (" + std::to_string(files.size()) + ")###conflicted_files";
+        ImGui::PushStyleColor(ImGuiCol_Text,red);
+        bool expanded = ImGui::CollapsingHeader(heading.c_str(),ImGuiTreeNodeFlags_DefaultOpen);
+        ImGui::PopStyleColor();
+        if (!expanded) return;
+        ImGui::BeginChild("conflicts",{0,26.0f*std::min<size_t>(files.size(),4)},0);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,{0,0});
+        ImGuiListClipper clipper; clipper.Begin(int(files.size()),26);
+        while (clipper.Step()) for (int i=clipper.DisplayStart;i<clipper.DisplayEnd;++i) {
+            const auto& file = *files[i];
+            ImGui::PushID(file.path.c_str());
+            auto pos = ImGui::GetCursorScreenPos();
+            float width = ImGui::GetContentRegionAvail().x;
+            if (ImGui::Selectable("##conflict",false,0,{0,26})) open_conflict(file);
+            text_clipped(ImGui::GetWindowDrawList(),{pos.x+6,pos.y+4},visible_path(file.path),
+                         ImGui::GetColorU32(ImGuiCol_Text),{pos.x+width,pos.y+26});
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Resolve %s",visible_path(file.path).c_str());
+            if (begin_context_menu()) {
+                if (ImGui::MenuItem("Resolve conflict...",nullptr,false,ready())) open_conflict(file);
+                if (ImGui::MenuItem("Take Current...",nullptr,false,ready())) open_conflict(file,0);
+                if (ImGui::MenuItem("Take Incoming...",nullptr,false,ready())) open_conflict(file,1);
+                end_context_menu();
+            }
+            ImGui::PopID();
+        }
+        ImGui::PopStyleVar(); ImGui::EndChild();
+    }
     void inspector() {
         if (!repo.operation.empty()) {
             ImGui::TextColored(mint,"%s in progress",repo.operation.c_str());
@@ -1814,9 +2006,9 @@ struct RepoTab {
                 ImGui::SameLine();
                 if (button("Skip...",ready())) { pending_kind = "skip"; pending_operation = operation; }
             }
-            if (conflicts) ImGui::TextWrapped("Click a conflicted file to open the editor, then save and mark resolved.");
             ImGui::Separator();
         }
+        conflicted_files();
         if (workspace) {
             ImGui::Text("%zu file changes on",repo.files.size()); ImGui::SameLine();
             ImGui::TextColored(mint,"%s",repo.branch.empty() ? "-" : repo.branch.c_str());
@@ -1892,9 +2084,11 @@ struct RepoTab {
             ImGui::TextWrapped("Replace remote history only if its tip still matches %s. New remote commits will cause rejection.",pending_push.expected.substr(0,12).c_str());
             ImGui::Checkbox("I understand this rewrites remote branch history",&hard_confirm);
         } else if (pending_kind == "delete branch") {
-            ImGui::TextWrapped("Delete %s at %s?",pending_branch.full.c_str(),pending_branch.id.substr(0,12).c_str());
-            if (pending_branch.full.rfind("refs/heads/",0) == 0) ImGui::Checkbox("Allow deleting an unmerged branch",&hard_confirm);
+            ImGui::TextWrapped("Delete %s at %s?",pending_ref.full.c_str(),pending_ref.id.substr(0,12).c_str());
+            if (pending_ref.full.rfind("refs/heads/",0) == 0) ImGui::Checkbox("Allow deleting an unmerged branch",&hard_confirm);
             else ImGui::TextWrapped("This deletes the branch on the remote server. A changed remote tip will cause rejection.");
+        } else if (pending_kind == "delete tag") {
+            ImGui::TextWrapped("Delete local tag %s at %s?",pending_ref.name.c_str(),pending_ref.id.substr(0,12).c_str());
         } else if (pending_kind == "discard lines" || pending_kind == "discard hunk") {
             ImGui::TextWrapped("Discard %zu changed lines in %s?",pending_diff_lines.size(),visible_path(pending_files.front().path).c_str());
             ImGui::BeginChild("discard_selection",{0,180},ImGuiChildFlags_Borders,ImGuiWindowFlags_HorizontalScrollbar);
@@ -1950,11 +2144,12 @@ struct RepoTab {
         bool enabled = ready() && (pending_kind != "reset" || reset_mode != 2 || hard_confirm) && (pending_kind != "force push" || hard_confirm);
         if (button("Confirm",enabled)) {
             auto kind = pending_kind; auto commit = pending_commit; auto saved = pending_stash;
-            auto files = pending_files; auto branch = pending_branch; auto push = pending_push; bool force = hard_confirm;
+            auto files = pending_files; auto ref = pending_ref; auto push = pending_push; bool force = hard_confirm;
             auto operation = pending_operation; int parent = mainline, mode = reset_mode; bool index = restore_index;
             auto patch = pending_diff; auto lines = pending_diff_lines;
-            mutate(kind,[kind,commit,saved,operation,parent,mode,index,files,branch,push,force,patch,lines](const eg::Git& git) {
-                if (kind == "delete branch") git.delete_branch(branch,force);
+            mutate(kind,[kind,commit,saved,operation,parent,mode,index,files,ref,push,force,patch,lines](const eg::Git& git) {
+                if (kind == "delete branch") git.delete_branch(ref,force);
+                else if (kind == "delete tag") git.delete_tag(ref);
                 else if (kind == "force push") git.force_push(push);
                 else if (kind == "cherry-pick") git.cherry_pick(commit,parent);
                 else if (kind == "revert") git.revert(commit,parent);

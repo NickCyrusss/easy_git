@@ -21,7 +21,7 @@ const eg::File& file_named(const eg::Snapshot& s, const std::string& name) {
 }
 
 int main(int argc, char** argv) {
-    fs::path base = eg::make_test_directory("easy-git-test-");
+    fs::path base = eg::make_scratch_directory("easy-git-test-");
     fs::path root = base / "orbit workspace 中文";
     bool keep = argc > 1 && std::string(argv[1]) == "--keep";
     try {
@@ -29,7 +29,7 @@ int main(int argc, char** argv) {
         // Windows ships no printf/false/sleep; the same runner contract is probed
         // through Git, which must also receive these arguments literally.
         std::string literal_text = "中文 folder $(literal) ; & | [x]";
-        fs::path probe_dir = eg::make_test_directory("easy-git-probe-");
+        fs::path probe_dir = eg::make_scratch_directory("easy-git-probe-");
         eg::Git probe(probe_dir.string());
         probe.checked({"init","--initial-branch=probe"});
         probe.checked({"config","test.literal",literal_text});
@@ -53,7 +53,7 @@ int main(int argc, char** argv) {
         git.checked({"config","user.email","test@example.invalid"});
         git.checked({"config","commit.gpgsign","false"});
         auto empty = git.load();
-        require(!empty.has_head && empty.commits.empty() && empty.branch == "main","Empty repository failed");
+        require(!empty.has_head && empty.head_id.empty() && empty.commits.empty() && empty.branch == "main","Empty repository failed");
 
         std::string special = "设计 notes ; $(touch SHOULD_NOT_EXIST) [x].txt";
         write(root / special,"first version\n");
@@ -120,7 +120,8 @@ int main(int argc, char** argv) {
         auto page = git.load(2);
         require(page.commits.size() == 2 && page.more,"History pagination failed");
         git.checked({"switch","--detach",s.commits.back().id});
-        require(git.load().branch.rfind("Detached at ",0) == 0,"Detached HEAD failed");
+        auto detached = git.load();
+        require(detached.branch.rfind("Detached at ",0) == 0 && detached.head_id == s.commits.back().id,"Detached HEAD failed");
         git.checked({"switch","--","main"});
 
         git.checked({"switch","-c","feature/file-preview"});
@@ -173,8 +174,17 @@ int main(int argc, char** argv) {
             write(root/"pull-test.txt",conflict); git.checked({"add","pull-test.txt"}); git.commit("Conflicting edit"); git.checked({"push"});
             auto local_conflict = read_lines(clone/"pull-test.txt"); local_conflict.replace(local_conflict.find("remote\n"),7,"local conflict\n");
             write(clone/"pull-test.txt",local_conflict);
-            bool failed = false; try { local.pull(); } catch (const std::exception&) { failed = true; }
-            require(failed && !local.load().stashes.empty(),"Conflicting pull did not preserve a backup");
+            auto head_before = local.checked({"rev-parse","HEAD"});
+            auto index_before = local.checked({"ls-files","--stage"});
+            auto stash_before = local.checked({"stash","list"});
+            auto worktrees_before = local.checked({"worktree","list","--porcelain"});
+            std::string error; try { local.pull(); } catch (const std::exception& e) { error = e.what(); }
+            require(error.find("Pull stopped") != std::string::npos && read(clone/"pull-test.txt")==local_conflict &&
+                    local.checked({"rev-parse","HEAD"})==head_before && local.checked({"ls-files","--stage"})==index_before &&
+                    local.checked({"stash","list"})==stash_before,"Conflicting pull changed HEAD, the index, local edits or stashes");
+            require(local.checked({"rev-parse","origin/main"})==git.checked({"rev-parse","HEAD"}),
+                    "Pull did not fetch the incoming commit before checking conflicts");
+            require(local.checked({"worktree","list","--porcelain"})==worktrees_before,"Pull conflict left a temporary worktree");
         }
 
         // Octopus merge, shared ancestor, and an unrelated root exercise lane continuity.
